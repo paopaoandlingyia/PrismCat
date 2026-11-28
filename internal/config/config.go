@@ -1,7 +1,9 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -20,7 +22,40 @@ const (
 	SSEKeepaliveModeOff                = "off"
 	SSEKeepaliveModeAfterHeaders       = "after_headers"
 	SSEKeepaliveModeFull               = "full"
+
+	// ConfigFileMode restricts config.yaml to the owner because it may contain
+	// UI password hashes or sensitive request override headers.
+	ConfigFileMode os.FileMode = 0600
+
+	DefaultRetentionDaysForInit = 7
 )
+
+// Canonical field keys used when reporting environment-variable overrides.
+const (
+	EnvKeyServerAddr              = "server.addr"
+	EnvKeyServerPort              = "server.port"
+	EnvKeyServerUIHosts           = "server.ui_hosts"
+	EnvKeyServerProxyDomains      = "server.proxy_domains"
+	EnvKeyServerUIPassword        = "server.ui_password"
+	EnvKeyServerEnablePathRouting = "server.enable_path_routing"
+	EnvKeyServerPathRoutingPrefix = "server.path_routing_prefix"
+	EnvKeyStorageDatabase         = "storage.database"
+	EnvKeyStorageBlobDir          = "storage.blob_dir"
+	EnvKeyStorageRetentionDays    = "storage.retention_days"
+	EnvKeyStorageMaxStorageBytes  = "storage.max_storage_bytes"
+	EnvKeyStorageAsyncBuffer      = "storage.async_buffer"
+	EnvKeyRequestOverridesEnabled = "request_overrides.enabled"
+)
+
+// LoadOptions controls how LoadWithOptions resolves instance paths.
+type LoadOptions struct {
+	// DataDir is the instance data directory used when storage.database or
+	// storage.blob_dir are omitted (or hold legacy default relative paths when
+	// ExplicitDataDir is true).
+	DataDir string
+	// ExplicitDataDir marks DataDir as explicitly chosen by -data or PRISMCAT_DATA_DIR.
+	ExplicitDataDir bool
+}
 
 // Config 应用配置
 type Config struct {
@@ -32,15 +67,19 @@ type Config struct {
 	Overrides RequestOverridesConfig    `yaml:"request_overrides"`
 	Usage     UsageExtractionConfig     `yaml:"usage_extraction"`
 
-	configPath     string // 配置文件路径
-	fileUIPassword string
-	envUIPassword  bool
-	mu             sync.RWMutex
+	configPath      string // 配置文件路径
+	dataDir         string // 实例数据目录
+	explicitDataDir bool
+	loaded          bool
+	file            PersistedConfig // 磁盘上持久化的真实配置（不含环境变量覆盖）
+	env             envOverrides    // 启动时解析的环境变量覆盖层（只读，永不落盘）
+	mu              sync.RWMutex
 }
 
-// persistedConfig contains only fields that belong in config.yaml. Keeping
-// runtime state out of this snapshot avoids copying Config's mutex during Save.
-type persistedConfig struct {
+// PersistedConfig contains only fields that belong in config.yaml. Keeping
+// runtime state and env overrides out of this struct avoids copying Config's
+// mutex or leaking env values during Save.
+type PersistedConfig struct {
 	Server    ServerConfig              `yaml:"server"`
 	Upstreams map[string]UpstreamConfig `yaml:"upstreams"`
 	Logging   LoggingConfig             `yaml:"logging"`
@@ -48,6 +87,26 @@ type persistedConfig struct {
 	Storage   StorageConfig             `yaml:"storage"`
 	Overrides RequestOverridesConfig    `yaml:"request_overrides"`
 	Usage     UsageExtractionConfig     `yaml:"usage_extraction"`
+}
+
+type envOverrides struct {
+	locked map[string]string
+
+	addr                    *string
+	port                    *int
+	uiHosts                 []string
+	hasUIHosts              bool
+	proxyDomains            []string
+	hasProxyDomains         bool
+	enablePathRouting       *bool
+	pathRoutingPrefix       *string
+	database                *string
+	blobDir                 *string
+	retentionDays           *int
+	maxStorageBytes         *int64
+	asyncBuffer             *int
+	uiPassword              *string
+	requestOverridesEnabled *bool
 }
 
 // ServerConfig 服务器配置
@@ -249,7 +308,7 @@ type LoggingConfig struct {
 
 // StorageConfig 存储配置
 type StorageConfig struct {
-	Database      string `yaml:"database"`
+	Database      string `yaml:"database,omitempty"`
 	RetentionDays int    `yaml:"retention_days"`
 	// MaxStorageBytes caps total storage (database + blobs). When exceeded the
 	// oldest unsaved logs are deleted until usage drops below the limit. 0 disables.
@@ -259,7 +318,7 @@ type StorageConfig struct {
 	// Supported values: "fs" (filesystem). (Others can be added later, e.g. "sqlite", "s3".)
 	BlobStore string `yaml:"blob_store"`
 	// BlobDir is used when BlobStore == "fs".
-	BlobDir string `yaml:"blob_dir"`
+	BlobDir string `yaml:"blob_dir,omitempty"`
 	// AsyncBuffer controls the capacity of the async log queue.
 	AsyncBuffer int `yaml:"async_buffer"`
 }
@@ -269,14 +328,8 @@ var (
 	once sync.Once
 )
 
-// Load 加载配置文件
-func Load(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("读取配置文件失败: %w", err)
-	}
-
-	c := Config{
+func defaultLoadedPersistedConfig() PersistedConfig {
+	return PersistedConfig{
 		Server: ServerConfig{
 			Port:                   8711,
 			UIHosts:                []string{"localhost", "127.0.0.1"},
@@ -297,113 +350,440 @@ func Load(path string) (*Config, error) {
 			BodyPreviewBytes:         512 * 1024, // 512KB
 		},
 		Storage: StorageConfig{
-			Database:    "./data/prismcat.db",
 			BlobStore:   "fs",
-			BlobDir:     "./data/blobs",
 			AsyncBuffer: 4096,
 		},
 		Overrides: RequestOverridesConfig{
 			MaxBodyBytes: 1 << 20,
+			Upstreams:    make(map[string]RequestOverrideUpstreamBinding),
 		},
 		Usage:     defaultUsageExtractionConfig(),
 		Upstreams: make(map[string]UpstreamConfig),
 	}
+}
 
-	if err := yaml.Unmarshal(data, &c); err != nil {
+// DefaultInitConfig returns the single canonical default config written when
+// initializing a brand-new config.yaml.
+func DefaultInitConfig() PersistedConfig {
+	c := defaultLoadedPersistedConfig()
+	c.Storage.RetentionDays = DefaultRetentionDaysForInit
+	return c
+}
+
+// WriteDefaultConfig writes the canonical default configuration to path with
+// owner-only permissions (0600).
+func WriteDefaultConfig(path string) error {
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return fmt.Errorf("创建配置目录失败: %w", err)
+		}
+	}
+	initCfg := DefaultInitConfig()
+	data, err := yaml.Marshal(&initCfg)
+	if err != nil {
+		return fmt.Errorf("序列化默认配置失败: %w", err)
+	}
+	if err := writeFileAtomic(path, data, ConfigFileMode); err != nil {
+		return fmt.Errorf("写入默认配置失败: %w", err)
+	}
+	return nil
+}
+
+// Load 加载配置文件
+func Load(path string) (*Config, error) {
+	return LoadWithOptions(path, LoadOptions{})
+}
+
+// LoadWithOptions loads a config file with explicit instance directory options.
+// It does not create database or blob directories on disk; storage constructors
+// are responsible for creating their own directories when opened.
+func LoadWithOptions(path string, opts LoadOptions) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("读取配置文件失败: %w", err)
+	}
+
+	fileCfg := defaultLoadedPersistedConfig()
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&fileCfg); err != nil && err != io.EOF {
 		return nil, fmt.Errorf("解析配置文件失败: %w", err)
 	}
 
-	c.configPath = path
-	c.fileUIPassword = c.Server.UIPassword
-
-	// 覆盖环境变量 (云端/容器化部署优先)
-	if envAddr := os.Getenv("PRISMCAT_ADDR"); envAddr != "" {
-		c.Server.Addr = envAddr
-	}
-	if envPort := os.Getenv("PRISMCAT_PORT"); envPort != "" {
-		if p, err := parsePort(envPort); err == nil {
-			c.Server.Port = p
-		}
-	}
-	if envUIHosts := os.Getenv("PRISMCAT_UI_HOSTS"); envUIHosts != "" {
-		c.Server.UIHosts = splitCSV(envUIHosts)
-	}
-	if envProxyDomains := os.Getenv("PRISMCAT_PROXY_DOMAINS"); envProxyDomains != "" {
-		c.Server.ProxyDomains = splitCSV(envProxyDomains)
-	}
-	if envEnablePathRouting := os.Getenv("PRISMCAT_ENABLE_PATH_ROUTING"); envEnablePathRouting != "" {
-		if enabled, err := strconv.ParseBool(envEnablePathRouting); err == nil {
-			c.Server.EnablePathRouting = enabled
-		}
-	}
-	if envPathRoutingPrefix := os.Getenv("PRISMCAT_PATH_ROUTING_PREFIX"); envPathRoutingPrefix != "" {
-		c.Server.PathRoutingPrefix = envPathRoutingPrefix
-	}
-	if envDB := os.Getenv("PRISMCAT_DB_PATH"); envDB != "" {
-		c.Storage.Database = envDB
-	}
-	if envBlobDir := os.Getenv("PRISMCAT_BLOB_DIR"); envBlobDir != "" {
-		c.Storage.BlobDir = envBlobDir
-	}
-	if envRetention := os.Getenv("PRISMCAT_RETENTION_DAYS"); envRetention != "" {
-		if d, err := parsePort(envRetention); err == nil { // reuse parsePort for int
-			c.Storage.RetentionDays = d
-		}
-	}
-	if envMaxStorage := os.Getenv("PRISMCAT_MAX_STORAGE_BYTES"); envMaxStorage != "" {
-		if n, err := strconv.ParseInt(envMaxStorage, 10, 64); err == nil && n >= 0 {
-			c.Storage.MaxStorageBytes = n
-		}
-	}
-	if envAsyncBuffer := os.Getenv("PRISMCAT_ASYNC_BUFFER"); envAsyncBuffer != "" {
-		if b, err := parsePort(envAsyncBuffer); err == nil {
-			c.Storage.AsyncBuffer = b
-		}
-	}
-	if envPassword := os.Getenv("PRISMCAT_UI_PASSWORD"); envPassword != "" {
-		c.envUIPassword = true
-		c.Server.UIPassword = envPassword
-	}
-	if envOverridesEnabled := os.Getenv("PRISMCAT_REQUEST_OVERRIDES_ENABLED"); envOverridesEnabled != "" {
-		if enabled, err := strconv.ParseBool(envOverridesEnabled); err == nil {
-			c.Overrides.Enabled = enabled
-		}
-	}
-
-	c.Server = normalizeServerConfig(c.Server)
-
-	normalizedUpstreams, err := normalizeUpstreams(c.Upstreams)
+	fileCfg, err = normalizePersistedConfig(fileCfg)
 	if err != nil {
 		return nil, err
 	}
-	c.Upstreams = normalizedUpstreams
-	logRules, err := NormalizeLoggingRules(c.LogRules)
+
+	envOv, err := parseEnvOverrides()
 	if err != nil {
 		return nil, err
 	}
-	c.LogRules = logRules
-	c.Overrides = NormalizeRequestOverrides(c.Overrides)
-	c.Usage = NormalizeUsageExtraction(c.Usage)
 
-	// 确保目录存在
-	dbDir := filepath.Dir(c.Storage.Database)
-	if err := os.MkdirAll(dbDir, 0755); err != nil {
-		return nil, fmt.Errorf("创建数据库目录失败: %w", err)
+	dataDir := strings.TrimSpace(opts.DataDir)
+	if dataDir == "" {
+		dataDir = filepath.Dir(path)
 	}
-	if c.Storage.BlobStore == "fs" {
-		if err := os.MkdirAll(c.Storage.BlobDir, 0755); err != nil {
-			return nil, fmt.Errorf("创建 blob 目录失败: %w", err)
-		}
+	if abs, err := filepath.Abs(dataDir); err == nil {
+		dataDir = abs
 	}
+
+	c := Config{
+		configPath:      path,
+		dataDir:         dataDir,
+		explicitDataDir: opts.ExplicitDataDir,
+		loaded:          true,
+		file:            fileCfg,
+		env:             envOv,
+	}
+	c.publishLocked()
 
 	cfg = &c
 	return &c, nil
 }
 
-func parsePort(s string) (int, error) {
-	var n int
-	_, err := fmt.Sscanf(s, "%d", &n)
-	return n, err
+func parseEnvOverrides() (envOverrides, error) {
+	ov := envOverrides{
+		locked: make(map[string]string),
+	}
+
+	if v := strings.TrimSpace(os.Getenv("PRISMCAT_ADDR")); v != "" {
+		ov.addr = &v
+		ov.locked[EnvKeyServerAddr] = "PRISMCAT_ADDR"
+	}
+	if v := strings.TrimSpace(os.Getenv("PRISMCAT_PORT")); v != "" {
+		p, err := strconv.Atoi(v)
+		if err != nil || p < 1 || p > 65535 {
+			return envOverrides{}, fmt.Errorf("环境变量 PRISMCAT_PORT 无效 (%q): 必须为 1-65535 的整数", v)
+		}
+		ov.port = &p
+		ov.locked[EnvKeyServerPort] = "PRISMCAT_PORT"
+	}
+	if v := strings.TrimSpace(os.Getenv("PRISMCAT_UI_HOSTS")); v != "" {
+		ov.uiHosts = splitCSV(v)
+		ov.hasUIHosts = true
+		ov.locked[EnvKeyServerUIHosts] = "PRISMCAT_UI_HOSTS"
+	}
+	if v := strings.TrimSpace(os.Getenv("PRISMCAT_PROXY_DOMAINS")); v != "" {
+		ov.proxyDomains = splitCSV(v)
+		ov.hasProxyDomains = true
+		ov.locked[EnvKeyServerProxyDomains] = "PRISMCAT_PROXY_DOMAINS"
+	}
+	if v := strings.TrimSpace(os.Getenv("PRISMCAT_ENABLE_PATH_ROUTING")); v != "" {
+		enabled, err := strconv.ParseBool(v)
+		if err != nil {
+			return envOverrides{}, fmt.Errorf("环境变量 PRISMCAT_ENABLE_PATH_ROUTING 无效 (%q): 必须为 true 或 false", v)
+		}
+		ov.enablePathRouting = &enabled
+		ov.locked[EnvKeyServerEnablePathRouting] = "PRISMCAT_ENABLE_PATH_ROUTING"
+	}
+	if v := strings.TrimSpace(os.Getenv("PRISMCAT_PATH_ROUTING_PREFIX")); v != "" {
+		ov.pathRoutingPrefix = &v
+		ov.locked[EnvKeyServerPathRoutingPrefix] = "PRISMCAT_PATH_ROUTING_PREFIX"
+	}
+	if v := strings.TrimSpace(os.Getenv("PRISMCAT_DB_PATH")); v != "" {
+		ov.database = &v
+		ov.locked[EnvKeyStorageDatabase] = "PRISMCAT_DB_PATH"
+	}
+	if v := strings.TrimSpace(os.Getenv("PRISMCAT_BLOB_DIR")); v != "" {
+		ov.blobDir = &v
+		ov.locked[EnvKeyStorageBlobDir] = "PRISMCAT_BLOB_DIR"
+	}
+	if v := strings.TrimSpace(os.Getenv("PRISMCAT_RETENTION_DAYS")); v != "" {
+		d, err := strconv.Atoi(v)
+		if err != nil || d < 0 {
+			return envOverrides{}, fmt.Errorf("环境变量 PRISMCAT_RETENTION_DAYS 无效 (%q): 必须为非负整数", v)
+		}
+		ov.retentionDays = &d
+		ov.locked[EnvKeyStorageRetentionDays] = "PRISMCAT_RETENTION_DAYS"
+	}
+	if v := strings.TrimSpace(os.Getenv("PRISMCAT_MAX_STORAGE_BYTES")); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 0 {
+			return envOverrides{}, fmt.Errorf("环境变量 PRISMCAT_MAX_STORAGE_BYTES 无效 (%q): 必须为非负整数", v)
+		}
+		ov.maxStorageBytes = &n
+		ov.locked[EnvKeyStorageMaxStorageBytes] = "PRISMCAT_MAX_STORAGE_BYTES"
+	}
+	if v := strings.TrimSpace(os.Getenv("PRISMCAT_ASYNC_BUFFER")); v != "" {
+		b, err := strconv.Atoi(v)
+		if err != nil || b <= 0 {
+			return envOverrides{}, fmt.Errorf("环境变量 PRISMCAT_ASYNC_BUFFER 无效 (%q): 必须为正整数", v)
+		}
+		ov.asyncBuffer = &b
+		ov.locked[EnvKeyStorageAsyncBuffer] = "PRISMCAT_ASYNC_BUFFER"
+	}
+	if v := os.Getenv("PRISMCAT_UI_PASSWORD"); v != "" {
+		ov.uiPassword = &v
+		ov.locked[EnvKeyServerUIPassword] = "PRISMCAT_UI_PASSWORD"
+	}
+	if v := strings.TrimSpace(os.Getenv("PRISMCAT_REQUEST_OVERRIDES_ENABLED")); v != "" {
+		enabled, err := strconv.ParseBool(v)
+		if err != nil {
+			return envOverrides{}, fmt.Errorf("环境变量 PRISMCAT_REQUEST_OVERRIDES_ENABLED 无效 (%q): 必须为 true 或 false", v)
+		}
+		ov.requestOverridesEnabled = &enabled
+		ov.locked[EnvKeyRequestOverridesEnabled] = "PRISMCAT_REQUEST_OVERRIDES_ENABLED"
+	}
+
+	return ov, nil
+}
+
+func (ov envOverrides) apply(in PersistedConfig) PersistedConfig {
+	out := clonePersistedConfig(in)
+	if ov.addr != nil {
+		out.Server.Addr = *ov.addr
+	}
+	if ov.port != nil {
+		out.Server.Port = *ov.port
+	}
+	if ov.hasUIHosts {
+		out.Server.UIHosts = append([]string(nil), ov.uiHosts...)
+	}
+	if ov.hasProxyDomains {
+		out.Server.ProxyDomains = append([]string(nil), ov.proxyDomains...)
+	}
+	if ov.enablePathRouting != nil {
+		out.Server.EnablePathRouting = *ov.enablePathRouting
+	}
+	if ov.pathRoutingPrefix != nil {
+		out.Server.PathRoutingPrefix = *ov.pathRoutingPrefix
+	}
+	if ov.database != nil {
+		out.Storage.Database = *ov.database
+	}
+	if ov.blobDir != nil {
+		out.Storage.BlobDir = *ov.blobDir
+	}
+	if ov.retentionDays != nil {
+		out.Storage.RetentionDays = *ov.retentionDays
+	}
+	if ov.maxStorageBytes != nil {
+		out.Storage.MaxStorageBytes = *ov.maxStorageBytes
+	}
+	if ov.asyncBuffer != nil {
+		out.Storage.AsyncBuffer = *ov.asyncBuffer
+	}
+	if ov.uiPassword != nil {
+		out.Server.UIPassword = *ov.uiPassword
+	}
+	if ov.requestOverridesEnabled != nil {
+		out.Overrides.Enabled = *ov.requestOverridesEnabled
+	}
+	out.Server = normalizeServerConfig(out.Server)
+	return out
+}
+
+func isLegacyDefaultPath(raw, legacyRelative string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || filepath.IsAbs(trimmed) {
+		return false
+	}
+	return filepath.Clean(trimmed) == filepath.Clean(legacyRelative)
+}
+
+func resolveStoragePaths(in StorageConfig, dataDir string, explicitDataDir bool, env envOverrides) StorageConfig {
+	out := in
+	if strings.TrimSpace(out.BlobStore) == "" {
+		out.BlobStore = "fs"
+	}
+	if out.AsyncBuffer <= 0 {
+		out.AsyncBuffer = 4096
+	}
+	if dataDir == "" {
+		return out
+	}
+
+	db := strings.TrimSpace(out.Database)
+	if db == "" || (explicitDataDir && env.database == nil && isLegacyDefaultPath(db, filepath.Join("data", "prismcat.db"))) {
+		out.Database = filepath.Join(dataDir, "prismcat.db")
+	}
+
+	blobDir := strings.TrimSpace(out.BlobDir)
+	if blobDir == "" || (explicitDataDir && env.blobDir == nil && isLegacyDefaultPath(blobDir, filepath.Join("data", "blobs"))) {
+		out.BlobDir = filepath.Join(dataDir, "blobs")
+	}
+	return out
+}
+
+func normalizePersistedConfig(in PersistedConfig) (PersistedConfig, error) {
+	in.Server = normalizeServerConfig(in.Server)
+	if in.Server.Port == 0 {
+		in.Server.Port = 8711
+	}
+	if in.Server.Port < 1 || in.Server.Port > 65535 {
+		return PersistedConfig{}, fmt.Errorf("无效的 server.port: %d（必须为 1-65535）", in.Server.Port)
+	}
+	if in.Logging.MaxRequestBody < 0 {
+		return PersistedConfig{}, fmt.Errorf("logging.max_request_body 不能为负数")
+	}
+	if in.Logging.MaxResponseBody < 0 {
+		return PersistedConfig{}, fmt.Errorf("logging.max_response_body 不能为负数")
+	}
+	if in.Logging.DetachBodyOverBytes < 0 {
+		return PersistedConfig{}, fmt.Errorf("logging.detach_body_over_bytes 不能为负数")
+	}
+	if in.Logging.BodyPreviewBytes < 0 {
+		return PersistedConfig{}, fmt.Errorf("logging.body_preview_bytes 不能为负数")
+	}
+	if in.Storage.RetentionDays < 0 {
+		return PersistedConfig{}, fmt.Errorf("storage.retention_days 不能为负数")
+	}
+	if in.Storage.MaxStorageBytes < 0 {
+		return PersistedConfig{}, fmt.Errorf("storage.max_storage_bytes 不能为负数")
+	}
+	if in.Storage.AsyncBuffer <= 0 {
+		in.Storage.AsyncBuffer = 4096
+	}
+	if strings.TrimSpace(in.Storage.BlobStore) == "" {
+		in.Storage.BlobStore = "fs"
+	}
+
+	normalizedUpstreams, err := normalizeUpstreams(in.Upstreams)
+	if err != nil {
+		return PersistedConfig{}, err
+	}
+	in.Upstreams = normalizedUpstreams
+
+	logRules, err := NormalizeLoggingRules(in.LogRules)
+	if err != nil {
+		return PersistedConfig{}, err
+	}
+	in.LogRules = logRules
+	in.Overrides = NormalizeRequestOverrides(in.Overrides)
+	in.Usage = NormalizeUsageExtraction(in.Usage)
+	return in, nil
+}
+
+func clonePersistedConfig(in PersistedConfig) PersistedConfig {
+	out := in
+	if len(in.Server.UIHosts) > 0 {
+		out.Server.UIHosts = append([]string(nil), in.Server.UIHosts...)
+	}
+	if len(in.Server.ProxyDomains) > 0 {
+		out.Server.ProxyDomains = append([]string(nil), in.Server.ProxyDomains...)
+	}
+	if len(in.Server.CORSAllowOrigins) > 0 {
+		out.Server.CORSAllowOrigins = append([]string(nil), in.Server.CORSAllowOrigins...)
+	}
+	if len(in.Server.CORSAllowMethods) > 0 {
+		out.Server.CORSAllowMethods = append([]string(nil), in.Server.CORSAllowMethods...)
+	}
+	if len(in.Server.CORSAllowHeaders) > 0 {
+		out.Server.CORSAllowHeaders = append([]string(nil), in.Server.CORSAllowHeaders...)
+	}
+	if in.Upstreams != nil {
+		out.Upstreams = make(map[string]UpstreamConfig, len(in.Upstreams))
+		for k, v := range in.Upstreams {
+			out.Upstreams[k] = cloneUpstreamConfig(v)
+		}
+	} else {
+		out.Upstreams = make(map[string]UpstreamConfig)
+	}
+	if len(in.Logging.SensitiveHeaders) > 0 {
+		out.Logging.SensitiveHeaders = append([]string(nil), in.Logging.SensitiveHeaders...)
+	}
+	out.LogRules.ModelPathTemplates = cloneModelPathTemplates(in.LogRules.ModelPathTemplates)
+	out.Overrides = cloneRequestOverridesConfig(in.Overrides)
+	out.Usage = cloneUsageExtractionConfig(in.Usage)
+	return out
+}
+
+func (c *Config) fileBaseLocked() PersistedConfig {
+	if c.loaded {
+		return clonePersistedConfig(c.file)
+	}
+	return clonePersistedConfig(PersistedConfig{
+		Server:    c.Server,
+		Upstreams: c.Upstreams,
+		Logging:   c.Logging,
+		LogRules:  c.LogRules,
+		Storage:   c.Storage,
+		Overrides: c.Overrides,
+		Usage:     c.Usage,
+	})
+}
+
+func (c *Config) publishLocked() {
+	effective := c.env.apply(c.file)
+	effective.Storage = resolveStoragePaths(effective.Storage, c.dataDir, c.explicitDataDir, c.env)
+	c.Server = effective.Server
+	c.Upstreams = effective.Upstreams
+	c.Logging = effective.Logging
+	c.LogRules = effective.LogRules
+	c.Storage = effective.Storage
+	c.Overrides = effective.Overrides
+	c.Usage = effective.Usage
+}
+
+func (c *Config) commitFileLocked(nextFile PersistedConfig) error {
+	normalized, err := normalizePersistedConfig(nextFile)
+	if err != nil {
+		return err
+	}
+	data, err := yaml.Marshal(&normalized)
+	if err != nil {
+		return fmt.Errorf("序列化配置失败: %w", err)
+	}
+	if err := writeFileAtomic(c.configPath, data, ConfigFileMode); err != nil {
+		return fmt.Errorf("写入配置文件失败: %w", err)
+	}
+	c.file = normalized
+	c.loaded = true
+	c.publishLocked()
+	return nil
+}
+
+// EnvLockedFields returns a copy of field keys currently overridden by
+// environment variables, mapped to the environment variable name.
+func (c *Config) EnvLockedFields() map[string]string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	out := make(map[string]string, len(c.env.locked))
+	for k, v := range c.env.locked {
+		out[k] = v
+	}
+	return out
+}
+
+// EnvLockedField checks whether a canonical config field key is overridden by
+// an environment variable and returns that variable name.
+func (c *Config) EnvLockedField(key string) (string, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	envName, ok := c.env.locked[key]
+	return envName, ok
+}
+
+// DataDir returns the resolved instance data directory.
+func (c *Config) DataDir() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.dataDir
+}
+
+// ConfigPath returns the active configuration file path.
+func (c *Config) ConfigPath() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.configPath
+}
+
+// StoragePathMismatchWarning returns a warning when only one of
+// storage.database or storage.blob_dir was explicitly customized while the
+// other relies on the default path.
+func (c *Config) StoragePathMismatchWarning() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	hasCustomDB := c.env.database != nil || (strings.TrimSpace(c.file.Storage.Database) != "" && !isLegacyDefaultPath(c.file.Storage.Database, filepath.Join("data", "prismcat.db")))
+	hasCustomBlob := c.env.blobDir != nil || (strings.TrimSpace(c.file.Storage.BlobDir) != "" && !isLegacyDefaultPath(c.file.Storage.BlobDir, filepath.Join("data", "blobs")))
+	if hasCustomDB != hasCustomBlob {
+		return fmt.Sprintf("检测到仅自定义了 storage.database (%s) 或 storage.blob_dir (%s) 之一；建议成对配置或改用 -data / PRISMCAT_DATA_DIR 整体切换数据目录，以避免数据库与 blob 目录错配", c.Storage.Database, c.Storage.BlobDir)
+	}
+	return ""
 }
 
 func splitCSV(s string) []string {
@@ -1103,28 +1483,30 @@ func (c *Config) Save() error {
 }
 
 func (c *Config) saveLocked() error {
-	saved := persistedConfig{
-		Server:    c.Server,
-		Upstreams: c.Upstreams,
-		Logging:   c.Logging,
-		LogRules:  c.LogRules,
-		Storage:   c.Storage,
-		Overrides: c.Overrides,
-		Usage:     c.Usage,
-	}
-	if c.envUIPassword {
-		saved.Server.UIPassword = c.fileUIPassword
-	}
-
+	saved := c.fileBaseLocked()
 	data, err := yaml.Marshal(&saved)
 	if err != nil {
 		return fmt.Errorf("序列化配置失败: %w", err)
 	}
 
-	if err := writeFileAtomic(c.configPath, data, 0644); err != nil {
+	if err := writeFileAtomic(c.configPath, data, ConfigFileMode); err != nil {
 		return fmt.Errorf("写入配置文件失败: %w", err)
 	}
 	return nil
+}
+
+// ApplyConfigUpdate validates, persists, and publishes an atomic update to the
+// on-disk configuration. If validation or disk write fails, in-memory state
+// remains completely unchanged.
+func (c *Config) ApplyConfigUpdate(fn func(*PersistedConfig) error) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	nextFile := c.fileBaseLocked()
+	if err := fn(&nextFile); err != nil {
+		return err
+	}
+	return c.commitFileLocked(nextFile)
 }
 
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
@@ -1158,13 +1540,115 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	return nil
 }
 
+// SetupUIPasswordHash atomically checks that no UI password is configured yet,
+// persists the hash to disk, and publishes it to memory. Returns (false, nil)
+// if a password is already configured.
+func (c *Config) SetupUIPasswordHash(hash string) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.Server.UIPassword != "" || strings.TrimSpace(c.Server.UIPasswordHash) != "" {
+		return false, nil
+	}
+	nextFile := c.fileBaseLocked()
+	nextFile.Server.UIPassword = ""
+	nextFile.Server.UIPasswordHash = strings.TrimSpace(hash)
+	if err := c.commitFileLocked(nextFile); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (c *Config) SetUIPasswordHash(hash string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	trimmed := strings.TrimSpace(hash)
+	if c.loaded {
+		c.file.Server.UIPassword = ""
+		c.file.Server.UIPasswordHash = trimmed
+		c.publishLocked()
+		return
+	}
 	c.Server.UIPassword = ""
-	c.Server.UIPasswordHash = strings.TrimSpace(hash)
-	c.fileUIPassword = ""
+	c.Server.UIPasswordHash = trimmed
+}
+
+// SaveUpstream validates, persists, and publishes an upstream upsert together
+// with optional single-target rule bindings in a single atomic write.
+func (c *Config) SaveUpstream(
+	name string,
+	upstream UpstreamConfig,
+	overrideBinding *RequestOverrideUpstreamBinding,
+	usageBinding *UsageExtractionUpstreamBinding,
+	clearLegacyBindings bool,
+) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	name = normalizeLower(name)
+	if name == "" {
+		return fmt.Errorf("upstream name is empty")
+	}
+	normalized, err := normalizeUpstreams(map[string]UpstreamConfig{name: upstream})
+	if err != nil {
+		return err
+	}
+
+	nextFile := c.fileBaseLocked()
+	if nextFile.Upstreams == nil {
+		nextFile.Upstreams = make(map[string]UpstreamConfig)
+	}
+	nextFile.Upstreams[name] = normalized[name]
+
+	if clearLegacyBindings {
+		if nextFile.Overrides.Upstreams != nil {
+			delete(nextFile.Overrides.Upstreams, name)
+		}
+		if nextFile.Usage.Upstreams != nil {
+			delete(nextFile.Usage.Upstreams, name)
+		}
+	} else {
+		if overrideBinding != nil {
+			if nextFile.Overrides.Upstreams == nil {
+				nextFile.Overrides.Upstreams = make(map[string]RequestOverrideUpstreamBinding)
+			}
+			binding := *overrideBinding
+			binding.RuleNames = normalizeNameList(binding.RuleNames)
+			nextFile.Overrides.Upstreams[name] = binding
+		}
+		if usageBinding != nil {
+			if nextFile.Usage.Upstreams == nil {
+				nextFile.Usage.Upstreams = make(map[string]UsageExtractionUpstreamBinding)
+			}
+			binding := *usageBinding
+			binding.RuleNames = normalizeNameList(binding.RuleNames)
+			nextFile.Usage.Upstreams[name] = binding
+		}
+	}
+
+	return c.commitFileLocked(nextFile)
+}
+
+// DeleteUpstream atomically removes an upstream and its rule bindings from disk
+// before updating in-memory state.
+func (c *Config) DeleteUpstream(name string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	name = normalizeLower(name)
+	if name == "" {
+		return fmt.Errorf("upstream name is empty")
+	}
+	nextFile := c.fileBaseLocked()
+	delete(nextFile.Upstreams, name)
+	if nextFile.Overrides.Upstreams != nil {
+		delete(nextFile.Overrides.Upstreams, name)
+	}
+	if nextFile.Usage.Upstreams != nil {
+		delete(nextFile.Usage.Upstreams, name)
+	}
+	return c.commitFileLocked(nextFile)
 }
 
 // AddUpstream 添加或更新上游配置
@@ -1180,8 +1664,19 @@ func (c *Config) AddUpstream(name string, config UpstreamConfig) error {
 	if err != nil {
 		return err
 	}
+	if c.loaded {
+		if c.file.Upstreams == nil {
+			c.file.Upstreams = make(map[string]UpstreamConfig)
+		}
+		c.file.Upstreams[name] = normalized[name]
+		c.publishLocked()
+		return nil
+	}
+	if c.Upstreams == nil {
+		c.Upstreams = make(map[string]UpstreamConfig)
+	}
 	c.Upstreams[name] = normalized[name]
-	return nil // 实际上应该由调用者决定是否立即 Save
+	return nil
 }
 
 // RemoveUpstream 删除上游配置
@@ -1192,6 +1687,17 @@ func (c *Config) RemoveUpstream(name string) error {
 	name = normalizeLower(name)
 	if name == "" {
 		return fmt.Errorf("upstream name is empty")
+	}
+	if c.loaded {
+		delete(c.file.Upstreams, name)
+		if c.file.Overrides.Upstreams != nil {
+			delete(c.file.Overrides.Upstreams, name)
+		}
+		if c.file.Usage.Upstreams != nil {
+			delete(c.file.Usage.Upstreams, name)
+		}
+		c.publishLocked()
+		return nil
 	}
 	delete(c.Upstreams, name)
 	if c.Overrides.Upstreams != nil {
@@ -1380,14 +1886,15 @@ func (c *Config) UsageExtractionSnapshotForTarget(upstreamName, targetName strin
 }
 
 // ActivateUpstreamTarget validates and persists a single pointer change. The
-// in-memory value is rolled back if the config file cannot be replaced.
+// in-memory value is updated only after the config file is replaced on disk.
 func (c *Config) ActivateUpstreamTarget(upstreamName, targetName string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	upstreamName = normalizeLower(upstreamName)
 	targetName = normalizeLower(targetName)
-	upstream, ok := c.Upstreams[upstreamName]
+	nextFile := c.fileBaseLocked()
+	upstream, ok := nextFile.Upstreams[upstreamName]
 	if !ok {
 		return fmt.Errorf("unknown upstream: %s", upstreamName)
 	}
@@ -1397,15 +1904,9 @@ func (c *Config) ActivateUpstreamTarget(upstreamName, targetName string) error {
 	if _, ok := upstream.Targets[targetName]; !ok {
 		return fmt.Errorf("upstream %q has no target %q", upstreamName, targetName)
 	}
-	previous := upstream.ActiveTarget
 	upstream.ActiveTarget = targetName
-	c.Upstreams[upstreamName] = upstream
-	if err := c.saveLocked(); err != nil {
-		upstream.ActiveTarget = previous
-		c.Upstreams[upstreamName] = upstream
-		return err
-	}
-	return nil
+	nextFile.Upstreams[upstreamName] = upstream
+	return c.commitFileLocked(nextFile)
 }
 
 // ExtractSubdomain 从 Host 中提取子域名

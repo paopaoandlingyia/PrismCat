@@ -6,7 +6,7 @@ import (
 	"flag"
 	"log"
 	"os"
-	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -16,144 +16,66 @@ import (
 	"github.com/paopaoandlingyia/PrismCat/internal/storage"
 )
 
-const defaultYAML = `
-server:
-  addr: 0.0.0.0
-  port: 8711
-  ui_hosts:
-    - localhost
-    - 127.0.0.1
-  ui_password: ""
-  proxy_domains:
-    - localhost
-
-logging:
-  max_request_body: 5242880       # 5MB
-  max_response_body: 33554432     # 32MB
-  sensitive_headers:
-    - Authorization
-    - api-key
-    - x-api-key
-  early_request_body_snapshot: false
-  detach_body_over_bytes: 2097152 # 2MB
-  body_preview_bytes: 524288      # 512KB
-
-storage:
-  database: "data/prismcat.db"
-  retention_days: 7
-  max_storage_bytes: 0            # 0 = no limit
-  blob_store: "fs"
-  blob_dir: "data/blobs"
-
-usage_extraction:
-  enabled: false
-  upstreams: {}
-  rules:
-    - name: OpenAI compatible
-      enabled: true
-      match:
-        content_types: ["application/json", "text/event-stream"]
-      paths:
-        input_tokens: ["/usage/prompt_tokens", "/usage/input_tokens"]
-        output_tokens: ["/usage/completion_tokens", "/usage/output_tokens"]
-        total_tokens: ["/usage/total_tokens"]
-        raw_usage: ["/usage"]
-    - name: OpenAI Responses
-      enabled: true
-      match:
-        content_types: ["application/json", "text/event-stream"]
-      paths:
-        input_tokens: ["/usage/input_tokens", "/response/usage/input_tokens"]
-        output_tokens: ["/usage/output_tokens", "/response/usage/output_tokens"]
-        total_tokens: ["/usage/total_tokens", "/response/usage/total_tokens"]
-        raw_usage: ["/usage", "/response/usage"]
-    - name: Anthropic
-      enabled: true
-      match:
-        content_types: ["application/json", "text/event-stream"]
-      paths:
-        input_tokens: ["/usage/input_tokens", "/message/usage/input_tokens"]
-        output_tokens: ["/usage/output_tokens", "/message/usage/output_tokens"]
-        raw_usage: ["/usage", "/message/usage"]
-    - name: Gemini
-      enabled: true
-      match:
-        content_types: ["application/json", "text/event-stream"]
-      paths:
-        input_tokens: ["/usageMetadata/promptTokenCount"]
-        output_tokens: ["/usageMetadata/candidatesTokenCount"]
-        total_tokens: ["/usageMetadata/totalTokenCount"]
-        raw_usage: ["/usageMetadata"]
-`
-
 func main() {
-	defaultPath := filepath.Join("data", "config.yaml")
-	configPath := flag.String("config", defaultPath, "配置文件路径")
+	dataDirFlag := flag.String("data", "", "实例数据目录（默认 ./data，包含 config.yaml、prismcat.db 和 blobs/）")
+	configPathFlag := flag.String("config", "", "配置文件路径（可选，默认读取数据目录下的 config.yaml）")
 	showConsole := flag.Bool("console", false, "是否显示控制台窗口")
 	flag.Parse()
 
-	// 显式传入的配置路径按启动时的目录解析，不受下面切换工作目录的影响。
-	if *configPath != defaultPath {
-		if abs, err := filepath.Abs(*configPath); err == nil {
-			*configPath = abs
+	baseDir, isAppBundle, err := defaultBaseDir()
+	if err != nil {
+		log.Fatalf("解析应用目录失败: %v", err)
+	}
+	if isAppBundle {
+		if err := os.MkdirAll(baseDir, 0755); err != nil {
+			log.Fatalf("创建应用目录失败: %v", err)
 		}
-	}
-	if err := prepareWorkDir(); err != nil {
-		log.Fatalf("准备工作目录失败: %v", err)
-	}
-
-	// 统一路径处理：如果要使用的是默认路径，但老路径 config.yaml 存在，则尝试迁移或提示
-	if *configPath == defaultPath {
-		if _, err := os.Stat("config.yaml"); err == nil {
-			if _, err := os.Stat(defaultPath); os.IsNotExist(err) {
-				log.Printf("检测到旧版配置文件 config.yaml，正在迁移到 data 目录...")
-				if err := os.MkdirAll("data", 0755); err == nil {
-					if err := os.Rename("config.yaml", defaultPath); err == nil {
-						log.Printf("迁移成功: config.yaml -> %s", defaultPath)
-					} else {
-						log.Printf("迁移失败: %v，将继续使用默认配置初始化", err)
-					}
-				}
-			}
+		if err := os.Chdir(baseDir); err != nil {
+			log.Fatalf("切换工作目录失败: %v", err)
 		}
 	}
 
-	// 检查配置文件是否存在
-	if _, err := os.Stat(*configPath); os.IsNotExist(err) {
-		log.Printf("未找到配置文件 %q，尝试初始化...", *configPath)
-
-		var configData []byte
-		// 1. 优先尝试从磁盘上的示例文件读取
-		if data, err := os.ReadFile("config.example.yaml"); err == nil {
-			log.Printf("使用磁盘上的 config.example.yaml 作为模版")
-			configData = data
-		} else {
-			// 2. 备选方案：使用内置的默认配置字符串
-			log.Printf("使用内置默认配置初始化")
-			configData = []byte(strings.TrimSpace(defaultYAML))
-		}
-
-		// 确保目标路径的父目录存在
-		if dir := filepath.Dir(*configPath); dir != "." {
-			if err := os.MkdirAll(dir, 0755); err != nil {
-				log.Fatalf("创建配置目录失败: %v", err)
-			}
-		}
-
-		if err := os.WriteFile(*configPath, configData, 0644); err != nil {
-			log.Fatalf("写入配置文件失败: %v", err)
-		}
+	paths, err := resolveStartupPaths(startupOptions{
+		DataFlag:   *dataDirFlag,
+		ConfigFlag: *configPathFlag,
+		DataDirEnv: os.Getenv("PRISMCAT_DATA_DIR"),
+		WorkDir:    baseDir,
+	})
+	if err != nil {
+		log.Fatalf("解析启动路径失败: %v", err)
+	}
+	if err := prepareAppLogging(paths.DataDir, isAppBundle); err != nil {
+		log.Fatalf("初始化应用日志失败: %v", err)
+	}
+	if err := ensureConfigFile(paths); err != nil {
+		log.Fatalf("准备配置文件失败: %v", err)
 	}
 
 	// 加载配置
-	cfg, err := config.Load(*configPath)
+	cfg, err := config.LoadWithOptions(paths.ConfigPath, config.LoadOptions{
+		DataDir:         paths.DataDir,
+		ExplicitDataDir: paths.ExplicitDataDir,
+	})
 	if err != nil {
 		log.Fatalf("加载配置失败: %v", err)
 	}
-	if err := cfg.EnsureModelPathTemplatesInitialized(); err != nil {
-		log.Fatalf("初始化模型日志路径模板失败: %v", err)
-	}
 	log.Printf("PrismCat %s 启动中...", config.Version)
+	log.Printf("数据目录: %s | 配置文件: %s", cfg.DataDir(), cfg.ConfigPath())
+	if locked := cfg.EnvLockedFields(); len(locked) > 0 {
+		keys := make([]string, 0, len(locked))
+		for k := range locked {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, k+"="+locked[k])
+		}
+		log.Printf("环境变量覆盖生效（不会写回 config.yaml）: %s", strings.Join(parts, ", "))
+	}
+	if warning := cfg.StoragePathMismatchWarning(); warning != "" {
+		log.Printf("警告: %s", warning)
+	}
 	log.Printf("配置已加载: DetachBodyOverBytes=%d, BodyPreviewBytes=%d",
 		cfg.Logging.DetachBodyOverBytes, cfg.Logging.BodyPreviewBytes)
 

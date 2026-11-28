@@ -6,11 +6,11 @@
 //
 // 这里只写入公开 API 端点(api.openai.com 之类,人人文档里都有),不含任何凭据。
 //
-//	go run ./scripts/seed-demo              # 写入 ./data/demo.db
+//	go run ./scripts/seed-demo              # 写入 ./demo-data/prismcat.db
 //	go run ./scripts/seed-demo -n 400       # 多灌一些
-//	go run ./scripts/seed-demo -out /tmp/x.db
+//	go run ./scripts/seed-demo -out /tmp/demo/prismcat.db
 //
-// 然后把 config.yaml 的 storage.database 指到这个文件、重启,截完图改回来即可。
+// 然后运行 prismcat -data ./demo-data 查看，截完图切回默认目录即可。
 // 脚本拒绝写入 ./data/prismcat.db,避免误伤真实数据。
 package main
 
@@ -88,7 +88,7 @@ var overrideRules = [][]string{
 }
 
 func main() {
-	out := flag.String("out", filepath.Join("data", "demo.db"), "输出数据库路径")
+	out := flag.String("out", filepath.Join("demo-data", "prismcat.db"), "输出数据库路径")
 	count := flag.Int("n", 260, "生成多少条日志")
 	hours := flag.Int("hours", 72, "时间跨度(小时),从现在往前")
 	seed := flag.Int64("seed", 20260813, "随机种子,同一个种子结果可复现")
@@ -177,7 +177,7 @@ func run(out string, count, hours int, seed int64, force bool) error {
 		return err
 	}
 	fmt.Println()
-	fmt.Println("把 config.yaml 的 storage.database 指到上面这个路径并重启,截完图改回去即可。")
+	fmt.Println("运行 prismcat -data <输出数据库所在目录> 即可切换查看演示数据，不会影响正式配置和日志。")
 	fmt.Println("注意:blob 目录(storage.blob_dir)是所有数据库共用的,不跟着 database 走。")
 	fmt.Println("旧版本在这种情况下会把 blob 仓库清空;当前版本有守卫会拒绝,但换库前仍建议先备份 data/。")
 	return nil

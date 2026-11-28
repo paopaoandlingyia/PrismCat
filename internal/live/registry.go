@@ -22,9 +22,10 @@ type Event struct {
 }
 
 type Registry struct {
-	mu                   sync.RWMutex
-	responsePreviewLimit int64
-	entries              map[string]*entry
+	mu                     sync.RWMutex
+	responsePreviewLimit   int64
+	responsePreviewLimitFn func() int64
+	entries                map[string]*entry
 }
 
 type entry struct {
@@ -38,6 +39,20 @@ func NewRegistry(responsePreviewLimit int64) *Registry {
 		responsePreviewLimit: responsePreviewLimit,
 		entries:              make(map[string]*entry),
 	}
+}
+
+func NewRegistryWithLimit(limitFn func() int64) *Registry {
+	return &Registry{
+		responsePreviewLimitFn: limitFn,
+		entries:                make(map[string]*entry),
+	}
+}
+
+func (r *Registry) currentPreviewLimit() int64 {
+	if r.responsePreviewLimitFn != nil {
+		return r.responsePreviewLimitFn()
+	}
+	return r.responsePreviewLimit
 }
 func (r *Registry) Register(logEntry *storage.RequestLog) {
 	if logEntry == nil || logEntry.ID == "" {
@@ -103,9 +118,9 @@ func (r *Registry) AppendResponseChunk(id string, chunk string, sizeDelta int64)
 	next.ResponseBodySize += sizeDelta
 
 	previewChunk := chunk
-	if r.responsePreviewLimit > 0 {
+	if limit := r.currentPreviewLimit(); limit > 0 {
 		currentBytes := int64(len(next.ResponseBody))
-		remaining := r.responsePreviewLimit - currentBytes
+		remaining := limit - currentBytes
 		switch {
 		case remaining <= 0:
 			previewChunk = ""

@@ -1,5 +1,6 @@
-# PrismCat 配置文件
-# 复制此文件为 config.yaml 并根据需要修改
+# PrismCat 配置参考示例（仅作参考，首次启动会自动生成干净的 data/config.yaml）
+# 实际配置文件位于数据目录下的 config.yaml（默认 ./data/config.yaml；macOS .app 在 ~/Library/Application Support/PrismCat/data/config.yaml）。
+# 也可通过 -data <目录> 或环境变量 PRISMCAT_DATA_DIR 指定数据目录。
 
 server:
   # 监听地址。默认为空（监听所有网卡）。
@@ -143,22 +144,25 @@ logging:
     - "x-api-key"
     - "api-key"
 
-# 模型日志路径模板。首次启动时会从程序内置的 ai_models.json 生成并写回此处。
-# 初始化后可在“日志规则”页面自由新建、重命名、编辑或删除，不会因程序升级而被覆盖。
+# 模型日志路径模板。
+# 未自定义时直接使用程序内置的默认模板；首次在“日志规则”页面编辑保存后会写回此处，之后不会因程序升级而被覆盖。
 logging_rules:
   model_path_templates_initialized: false
   model_path_templates: []
 
 # 存储配置
 storage:
-  # SQLite 数据库路径
-  database: "./data/prismcat.db"
-  # 日志保留天数；0 = 永久保留
-  retention_days: 30
+  # SQLite 数据库路径；留空时默认位于 <数据目录>/prismcat.db（推荐留空，便于用 -data 整体切换目录）
+  # database: "./data/prismcat.db"
+  # 日志保留天数；首次初始化默认 7 天，0 = 永久保留
+  retention_days: 7
+  # 最大存储上限（字节，数据库 + Blob 总计）；0 = 不限制
+  max_storage_bytes: 0
 
   # blob 存储（用于分离大 body）
   blob_store: "fs"
-  blob_dir: "./data/blobs"
+  # blob 目录；留空时默认位于 <数据目录>/blobs（推荐与 database 一同留空）
+  # blob_dir: "./data/blobs"
   
   # async_buffer controls the capacity of the async log queue.
   # Larger values allow handling higher burst throughput but use more memory.

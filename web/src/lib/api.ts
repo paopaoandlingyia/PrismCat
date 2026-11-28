@@ -382,13 +382,33 @@ export async function addUpstream(
     targets?: Record<string, UpstreamTarget>,
     logging_path_filter?: LoggingPathFilter,
     sse_keepalive?: SSEKeepaliveConfig,
+    options?: {
+        request_overrides_binding?: RuleBinding
+        usage_extraction_binding?: RuleBinding
+        clear_legacy_bindings?: boolean
+    },
 ): Promise<void> {
     const response = await fetch(`${API_BASE}/upstreams`, {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ name, target, timeout, response_header_timeout, response_body_first_byte_timeout, response_body_idle_timeout, order, outbound_proxy, logging_enabled, active_target, targets, logging_path_filter, sse_keepalive }),
+        body: JSON.stringify({
+            name,
+            target,
+            timeout,
+            response_header_timeout,
+            response_body_first_byte_timeout,
+            response_body_idle_timeout,
+            order,
+            outbound_proxy,
+            logging_enabled,
+            active_target,
+            targets,
+            logging_path_filter,
+            sse_keepalive,
+            ...options,
+        }),
     })
     if (!response.ok) {
         const error = await response.json().catch(() => ({ error: '请求失败' }))
@@ -462,6 +482,8 @@ export async function removeUpstream(name: string): Promise<void> {
 // 应用配置类型
 export interface AppConfig {
     version: string
+    data_dir?: string
+    env_overrides?: Record<string, string>
     server: {
         proxy_domains: string[]
         enable_path_routing: boolean

@@ -730,6 +730,9 @@ func (h *Handler) handleUpstreams(w http.ResponseWriter, r *http.Request) {
 			LoggingPathFilter            *config.LoggingPathFilterConfig        `json:"logging_path_filter"`
 			ActiveTarget                 string                                 `json:"active_target"`
 			Targets                      map[string]config.UpstreamTargetConfig `json:"targets"`
+			RequestOverridesBinding      *config.RequestOverrideUpstreamBinding `json:"request_overrides_binding"`
+			UsageExtractionBinding       *config.UsageExtractionUpstreamBinding `json:"usage_extraction_binding"`
+			ClearLegacyBindings          bool                                   `json:"clear_legacy_bindings"`
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1MB
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -759,26 +762,32 @@ func (h *Handler) handleUpstreams(w http.ResponseWriter, r *http.Request) {
 			sseKeepalive = req.SSEKeepalive
 		}
 
-		err := h.cfg.AddUpstream(req.Name, config.UpstreamConfig{
-			Target:                       req.Target,
-			Timeout:                      req.Timeout,
-			ResponseHeaderTimeout:        req.ResponseHeaderTimeout,
-			ResponseBodyFirstByteTimeout: req.ResponseBodyFirstByteTimeout,
-			ResponseBodyIdleTimeout:      req.ResponseBodyIdleTimeout,
-			SSEKeepalive:                 sseKeepalive,
-			Order:                        req.Order,
-			OutboundProxy:                req.OutboundProxy,
-			LoggingDisabled:              loggingDisabled,
-			LoggingPathFilter:            loggingPathFilter,
-			ActiveTarget:                 req.ActiveTarget,
-			Targets:                      req.Targets,
-		})
+		err := h.cfg.SaveUpstream(
+			req.Name,
+			config.UpstreamConfig{
+				Target:                       req.Target,
+				Timeout:                      req.Timeout,
+				ResponseHeaderTimeout:        req.ResponseHeaderTimeout,
+				ResponseBodyFirstByteTimeout: req.ResponseBodyFirstByteTimeout,
+				ResponseBodyIdleTimeout:      req.ResponseBodyIdleTimeout,
+				SSEKeepalive:                 sseKeepalive,
+				Order:                        req.Order,
+				OutboundProxy:                req.OutboundProxy,
+				LoggingDisabled:              loggingDisabled,
+				LoggingPathFilter:            loggingPathFilter,
+				ActiveTarget:                 req.ActiveTarget,
+				Targets:                      req.Targets,
+			},
+			req.RequestOverridesBinding,
+			req.UsageExtractionBinding,
+			req.ClearLegacyBindings,
+		)
 		if err != nil {
+			if strings.Contains(err.Error(), "写入配置文件失败") || strings.Contains(err.Error(), "序列化配置失败") {
+				h.jsonError(w, "保存配置失败: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
 			h.jsonError(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		if err := h.cfg.Save(); err != nil {
-			h.jsonError(w, "保存配置失败: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
 		h.jsonResponse(w, map[string]string{"status": "ok"})
@@ -792,11 +801,7 @@ func (h *Handler) handleUpstreams(w http.ResponseWriter, r *http.Request) {
 			h.jsonError(w, "名称必填", http.StatusBadRequest)
 			return
 		}
-		if err := h.cfg.RemoveUpstream(name); err != nil {
-			h.jsonError(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		if err := h.cfg.Save(); err != nil {
+		if err := h.cfg.DeleteUpstream(name); err != nil {
 			h.jsonError(w, "保存配置失败: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -888,7 +893,9 @@ func (h *Handler) handleConfig(w http.ResponseWriter, r *http.Request) {
 		overrides := h.cfg.RequestOverridesSnapshot()
 		usageExtraction := h.cfg.UsageExtractionSnapshot()
 		h.jsonResponse(w, map[string]interface{}{
-			"version": config.Version,
+			"version":       config.Version,
+			"data_dir":      h.cfg.DataDir(),
+			"env_overrides": h.cfg.EnvLockedFields(),
 			"server": map[string]interface{}{
 				"proxy_domains":       serverCfg.ProxyDomains,
 				"enable_path_routing": serverCfg.EnablePathRouting,
@@ -936,8 +943,13 @@ func (h *Handler) handleConfig(w http.ResponseWriter, r *http.Request) {
 				RetentionDays   *int   `json:"retention_days"`
 				MaxStorageBytes *int64 `json:"max_storage_bytes"`
 			} `json:"storage"`
-			RequestOverrides *config.RequestOverridesConfig `json:"request_overrides"`
-			UsageExtraction  *config.UsageExtractionConfig  `json:"usage_extraction"`
+			RequestOverrides *struct {
+				Enabled      *bool                                            `json:"enabled"`
+				MaxBodyBytes *int64                                           `json:"max_body_bytes"`
+				Upstreams    *map[string]config.RequestOverrideUpstreamBinding `json:"upstreams"`
+				Rules        *[]config.RequestOverrideRule                    `json:"rules"`
+			} `json:"request_overrides"`
+			UsageExtraction *config.UsageExtractionConfig `json:"usage_extraction"`
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1MB
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -945,8 +957,43 @@ func (h *Handler) handleConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// 更新日志配置
-		h.cfg.Update(func(c *config.Config) {
+		// Reject edits to fields currently controlled by environment variables.
+		if req.Server != nil {
+			if req.Server.EnablePathRouting != nil {
+				if envName, locked := h.cfg.EnvLockedField(config.EnvKeyServerEnablePathRouting); locked {
+					h.jsonError(w, fmt.Sprintf("路径路由开关当前由环境变量 %s 控制，请修改环境变量后重启", envName), http.StatusBadRequest)
+					return
+				}
+			}
+			if req.Server.PathRoutingPrefix != nil {
+				if envName, locked := h.cfg.EnvLockedField(config.EnvKeyServerPathRoutingPrefix); locked {
+					h.jsonError(w, fmt.Sprintf("路径路由前缀当前由环境变量 %s 控制，请修改环境变量后重启", envName), http.StatusBadRequest)
+					return
+				}
+			}
+		}
+		if req.Storage != nil {
+			if req.Storage.RetentionDays != nil {
+				if envName, locked := h.cfg.EnvLockedField(config.EnvKeyStorageRetentionDays); locked {
+					h.jsonError(w, fmt.Sprintf("日志保留天数当前由环境变量 %s 控制，请修改环境变量后重启", envName), http.StatusBadRequest)
+					return
+				}
+			}
+			if req.Storage.MaxStorageBytes != nil {
+				if envName, locked := h.cfg.EnvLockedField(config.EnvKeyStorageMaxStorageBytes); locked {
+					h.jsonError(w, fmt.Sprintf("最大存储上限当前由环境变量 %s 控制，请修改环境变量后重启", envName), http.StatusBadRequest)
+					return
+				}
+			}
+		}
+		if req.RequestOverrides != nil && req.RequestOverrides.Enabled != nil {
+			if envName, locked := h.cfg.EnvLockedField(config.EnvKeyRequestOverridesEnabled); locked {
+				h.jsonError(w, fmt.Sprintf("请求参数覆盖总开关当前由环境变量 %s 控制，请修改环境变量后重启", envName), http.StatusBadRequest)
+				return
+			}
+		}
+
+		err := h.cfg.ApplyConfigUpdate(func(c *config.PersistedConfig) error {
 			if req.Server != nil {
 				if req.Server.EnablePathRouting != nil {
 					c.Server.EnablePathRouting = *req.Server.EnablePathRouting
@@ -990,16 +1037,32 @@ func (h *Handler) handleConfig(w http.ResponseWriter, r *http.Request) {
 			}
 
 			if req.RequestOverrides != nil {
-				c.Overrides = config.NormalizeRequestOverrides(*req.RequestOverrides)
+				nextOverrides := c.Overrides
+				if req.RequestOverrides.Enabled != nil {
+					nextOverrides.Enabled = *req.RequestOverrides.Enabled
+				}
+				if req.RequestOverrides.MaxBodyBytes != nil {
+					nextOverrides.MaxBodyBytes = *req.RequestOverrides.MaxBodyBytes
+				}
+				if req.RequestOverrides.Upstreams != nil {
+					nextOverrides.Upstreams = *req.RequestOverrides.Upstreams
+				}
+				if req.RequestOverrides.Rules != nil {
+					nextOverrides.Rules = *req.RequestOverrides.Rules
+				}
+				c.Overrides = config.NormalizeRequestOverrides(nextOverrides)
 			}
 			if req.UsageExtraction != nil {
 				c.Usage = config.NormalizeUsageExtraction(*req.UsageExtraction)
 			}
+			return nil
 		})
-
-		// 保存配置
-		if err := h.cfg.Save(); err != nil {
-			h.jsonError(w, "保存配置失败: "+err.Error(), http.StatusInternalServerError)
+		if err != nil {
+			if strings.Contains(err.Error(), "写入配置文件失败") || strings.Contains(err.Error(), "序列化配置失败") {
+				h.jsonError(w, "保存配置失败: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
+			h.jsonError(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		h.jsonResponse(w, map[string]string{"status": "ok"})

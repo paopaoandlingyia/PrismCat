@@ -196,7 +196,9 @@ type Server struct {
 
 // New 创建服务器实例
 func New(cfg *config.Config, repo storage.Repository, blobs storage.BlobStore) *Server {
-	liveRegistry := live.NewRegistry(cfg.LoggingSnapshot().BodyPreviewBytes)
+	liveRegistry := live.NewRegistryWithLimit(func() int64 {
+		return cfg.LoggingSnapshot().BodyPreviewBytes
+	})
 	traceSeq := trace.NewSequencer()
 	return &Server{
 		cfg:    cfg,

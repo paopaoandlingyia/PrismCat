@@ -265,7 +265,27 @@ server {
 
 ## 配置参考
 
-配置文件位于 `data/config.yaml`，首次启动自动创建。大多数选项可通过 UI 的 Settings 页面修改。
+PrismCat 以**单个数据目录**组织所有运行文件（默认 `./data`，macOS `.app` 在 `~/Library/Application Support/PrismCat/data`，可通过 `-data <目录>` 或 `PRISMCAT_DATA_DIR` 指定）：
+
+- `config.yaml`：实例配置（首次启动自动创建，日常可通过 UI 的 Settings 页面修改；如需手动编辑，请先停止服务）
+- `prismcat.db`：SQLite 日志数据库
+- `blobs/`：大请求/响应正文的附件目录
+
+### 环境变量
+
+部署期常用的环境变量会在启动时覆盖 `config.yaml` 中的对应项，但**永远不会写回 `config.yaml`**。被环境变量接管的选项在 Settings 页面会显示对应变量名并锁定；移除环境变量并重启后，自动恢复 `config.yaml` 中的原值。
+
+| 环境变量 | 作用 | 默认值 |
+|---|---|---|
+| `PRISMCAT_DATA_DIR` | 实例数据目录（包含 `config.yaml`、`prismcat.db`、`blobs/`） | `./data` |
+| `PRISMCAT_ADDR` | 监听地址（仅本机访问可设为 `127.0.0.1`） | 空（监听全部网卡） |
+| `PRISMCAT_PORT` | 监听端口 | `8711` |
+| `PRISMCAT_UI_HOSTS` | 控制台访问 Host（逗号分隔） | `localhost,127.0.0.1` |
+| `PRISMCAT_PROXY_DOMAINS` | 子域名路由基础域名（逗号分隔） | `localhost` |
+| `PRISMCAT_UI_PASSWORD` | 控制台登录密码（优先于配置文件） | 空（首次访问 UI 设置） |
+| `PRISMCAT_ENABLE_PATH_ROUTING` | 是否开启路径路由兼容模式（`true` / `false`） | `false` |
+
+> 仍兼容旧版部署中常用的 `PRISMCAT_RETENTION_DAYS`、`PRISMCAT_MAX_STORAGE_BYTES`、`PRISMCAT_PATH_ROUTING_PREFIX`、`PRISMCAT_REQUEST_OVERRIDES_ENABLED` 等变量；它们同样只做临时覆盖，不会写回 `config.yaml`。
 
 <details>
 <summary>完整配置示例</summary>

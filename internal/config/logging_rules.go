@@ -387,34 +387,10 @@ func cloneSystemModelPathTemplates(in []SystemModelPathTemplate) []SystemModelPa
 	return out
 }
 
-func (c *Config) LoggingRulesSnapshot() LoggingRulesConfig {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	out := c.LogRules
-	out.ModelPathTemplates = cloneModelPathTemplates(c.LogRules.ModelPathTemplates)
-	return out
-}
-
-func (c *Config) ReplaceModelPathTemplates(templates []ModelPathTemplate) error {
-	normalized, err := normalizeModelPathTemplates(templates)
-	if err != nil {
-		return err
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	previous := c.LogRules.ModelPathTemplates
-	c.LogRules.ModelPathTemplates = normalized
-	if err := c.saveLocked(); err != nil {
-		c.LogRules.ModelPathTemplates = previous
-		return err
-	}
-	return nil
-}
-
-func (c *Config) EnsureModelPathTemplatesInitialized() error {
+func defaultModelPathTemplates() ([]ModelPathTemplate, error) {
 	catalog, err := SystemModelPathTemplates()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defaults := make([]ModelPathTemplate, 0, len(catalog))
 	for _, template := range catalog {
@@ -426,20 +402,58 @@ func (c *Config) EnsureModelPathTemplatesInitialized() error {
 		}
 	}
 	if len(defaults) == 0 {
-		return fmt.Errorf("embedded ai_models.json has no templates marked for initialization")
+		return nil, fmt.Errorf("embedded ai_models.json has no templates marked for initialization")
+	}
+	return defaults, nil
+}
+
+func (c *Config) LoggingRulesSnapshot() LoggingRulesConfig {
+	c.mu.RLock()
+	out := c.LogRules
+	out.ModelPathTemplates = cloneModelPathTemplates(c.LogRules.ModelPathTemplates)
+	c.mu.RUnlock()
+
+	// Serve built-in initial templates on demand without rewriting config.yaml
+	// at startup. Once the user saves (including saving an empty list),
+	// ModelPathTemplatesInitialized becomes true and their choice is preserved.
+	if !out.ModelPathTemplatesInitialized && len(out.ModelPathTemplates) == 0 {
+		if defaults, err := defaultModelPathTemplates(); err == nil {
+			out.ModelPathTemplates = defaults
+		}
+	}
+	return out
+}
+
+func (c *Config) ReplaceModelPathTemplates(templates []ModelPathTemplate) error {
+	normalized, err := normalizeModelPathTemplates(templates)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	nextFile := c.fileBaseLocked()
+	nextFile.LogRules.ModelPathTemplates = normalized
+	nextFile.LogRules.ModelPathTemplatesInitialized = true
+	return c.commitFileLocked(nextFile)
+}
+
+func (c *Config) EnsureModelPathTemplatesInitialized() error {
+	defaults, err := defaultModelPathTemplates()
+	if err != nil {
+		return err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.LogRules.ModelPathTemplatesInitialized {
 		return nil
 	}
-	previous := c.LogRules
-	if len(c.LogRules.ModelPathTemplates) == 0 {
-		c.LogRules.ModelPathTemplates = defaults
+	nextFile := c.fileBaseLocked()
+	if len(nextFile.LogRules.ModelPathTemplates) == 0 {
+		nextFile.LogRules.ModelPathTemplates = defaults
 	}
-	c.LogRules.ModelPathTemplatesInitialized = true
-	if err := c.saveLocked(); err != nil {
-		c.LogRules = previous
+	nextFile.LogRules.ModelPathTemplatesInitialized = true
+	if err := c.commitFileLocked(nextFile); err != nil {
 		return fmt.Errorf("save initialized model path templates: %w", err)
 	}
 	return nil

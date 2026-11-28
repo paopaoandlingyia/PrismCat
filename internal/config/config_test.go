@@ -640,3 +640,189 @@ func TestNormalizeUpstreamsTrimsAndRejectsTargets(t *testing.T) {
 		t.Fatal("normalizeUpstreams accepted an invalid preset target URL")
 	}
 }
+
+func TestEnvOverridesNeverPersistToConfigFile(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yaml")
+	content := `server:
+  port: 8711
+  enable_path_routing: false
+  path_routing_prefix: /_proxy
+  ui_password: file-password
+storage:
+  retention_days: 7
+  max_storage_bytes: 1024
+request_overrides:
+  enabled: false
+`
+	if err := os.WriteFile(configPath, []byte(content), 0600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	t.Setenv("PRISMCAT_PORT", "9090")
+	t.Setenv("PRISMCAT_ENABLE_PATH_ROUTING", "true")
+	t.Setenv("PRISMCAT_PATH_ROUTING_PREFIX", "/custom")
+	t.Setenv("PRISMCAT_RETENTION_DAYS", "30")
+	t.Setenv("PRISMCAT_MAX_STORAGE_BYTES", "4096")
+	t.Setenv("PRISMCAT_REQUEST_OVERRIDES_ENABLED", "true")
+	t.Setenv("PRISMCAT_UI_PASSWORD", "env-password")
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if cfg.Server.Port != 9090 || !cfg.Server.EnablePathRouting || cfg.Server.PathRoutingPrefix != "/custom" {
+		t.Fatalf("env server overrides not applied: %+v", cfg.Server)
+	}
+	if cfg.Storage.RetentionDays != 30 || cfg.Storage.MaxStorageBytes != 4096 || !cfg.Overrides.Enabled {
+		t.Fatalf("env storage/override overrides not applied: storage=%+v overrides=%+v", cfg.Storage, cfg.Overrides)
+	}
+
+	// Mutate an unrelated setting and save.
+	if err := cfg.ApplyConfigUpdate(func(c *PersistedConfig) error {
+		c.Logging.BodyPreviewBytes = 123456
+		return nil
+	}); err != nil {
+		t.Fatalf("ApplyConfigUpdate returned error: %v", err)
+	}
+
+	// Effective runtime values should still reflect env overrides.
+	if cfg.Server.Port != 9090 || !cfg.Server.EnablePathRouting || cfg.Storage.RetentionDays != 30 {
+		t.Fatalf("runtime env overrides lost after save: server=%+v storage=%+v", cfg.Server, cfg.Storage)
+	}
+
+	// Disk file must preserve original file values and never persist env values.
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("read saved config: %v", err)
+	}
+	savedText := string(raw)
+	for _, leaked := range []string{"9090", "enable_path_routing: true", "/custom", "retention_days: 30", "max_storage_bytes: 4096", "env-password"} {
+		if strings.Contains(savedText, leaked) {
+			t.Fatalf("saved config leaked env override %q:\n%s", leaked, savedText)
+		}
+	}
+	if !strings.Contains(savedText, "body_preview_bytes: 123456") {
+		t.Fatalf("saved config missing updated non-env field:\n%s", savedText)
+	}
+
+	// Reload without env overrides and verify original file values come back.
+	t.Setenv("PRISMCAT_PORT", "")
+	t.Setenv("PRISMCAT_ENABLE_PATH_ROUTING", "")
+	t.Setenv("PRISMCAT_PATH_ROUTING_PREFIX", "")
+	t.Setenv("PRISMCAT_RETENTION_DAYS", "")
+	t.Setenv("PRISMCAT_MAX_STORAGE_BYTES", "")
+	t.Setenv("PRISMCAT_REQUEST_OVERRIDES_ENABLED", "")
+	t.Setenv("PRISMCAT_UI_PASSWORD", "")
+
+	reloaded, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("reload config: %v", err)
+	}
+	if reloaded.Server.Port != 8711 || reloaded.Server.EnablePathRouting || reloaded.Storage.RetentionDays != 7 || reloaded.Overrides.Enabled {
+		t.Fatalf("reloaded config did not restore file values: server=%+v storage=%+v overrides=%+v", reloaded.Server, reloaded.Storage, reloaded.Overrides)
+	}
+	if reloaded.Logging.BodyPreviewBytes != 123456 {
+		t.Fatalf("reloaded body_preview_bytes = %d, want 123456", reloaded.Logging.BodyPreviewBytes)
+	}
+}
+
+func TestLoadRejectsInvalidEnvAndUnknownYAMLFields(t *testing.T) {
+	dir := t.TempDir()
+	validPath := filepath.Join(dir, "valid.yaml")
+	if err := os.WriteFile(validPath, []byte("server:\n  port: 8711\n"), 0600); err != nil {
+		t.Fatalf("write valid config: %v", err)
+	}
+
+	for _, tc := range []struct {
+		env string
+		val string
+	}{
+		{"PRISMCAT_PORT", "abc"},
+		{"PRISMCAT_PORT", "70000"},
+		{"PRISMCAT_ENABLE_PATH_ROUTING", "yes"},
+		{"PRISMCAT_RETENTION_DAYS", "-5"},
+		{"PRISMCAT_MAX_STORAGE_BYTES", "-1"},
+		{"PRISMCAT_ASYNC_BUFFER", "0"},
+		{"PRISMCAT_REQUEST_OVERRIDES_ENABLED", "maybe"},
+	} {
+		t.Run(tc.env+"="+tc.val, func(t *testing.T) {
+			t.Setenv(tc.env, tc.val)
+			if _, err := Load(validPath); err == nil {
+				t.Fatalf("Load succeeded with invalid %s=%q, want error", tc.env, tc.val)
+			}
+		})
+	}
+
+	typoPath := filepath.Join(dir, "typo.yaml")
+	if err := os.WriteFile(typoPath, []byte("server:\n  portt: 8711\n"), 0600); err != nil {
+		t.Fatalf("write typo config: %v", err)
+	}
+	if _, err := Load(typoPath); err == nil {
+		t.Fatal("Load accepted unknown YAML field, want error")
+	}
+}
+
+func TestLoadWithExplicitDataDirResolvesStoragePathsWithoutCreatingDirs(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "instance-a")
+	if err := os.MkdirAll(dataDir, 0755); err != nil {
+		t.Fatalf("mkdir dataDir: %v", err)
+	}
+	configPath := filepath.Join(dataDir, "config.yaml")
+	legacyYAML := "storage:\n  database: ./data/prismcat.db\n  blob_dir: ./data/blobs\n"
+	if err := os.WriteFile(configPath, []byte(legacyYAML), 0600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := LoadWithOptions(configPath, LoadOptions{
+		DataDir:         dataDir,
+		ExplicitDataDir: true,
+	})
+	if err != nil {
+		t.Fatalf("LoadWithOptions error: %v", err)
+	}
+	wantDB := filepath.Join(dataDir, "prismcat.db")
+	wantBlobs := filepath.Join(dataDir, "blobs")
+	if cfg.Storage.Database != wantDB {
+		t.Fatalf("Storage.Database = %q, want %q", cfg.Storage.Database, wantDB)
+	}
+	if cfg.Storage.BlobDir != wantBlobs {
+		t.Fatalf("Storage.BlobDir = %q, want %q", cfg.Storage.BlobDir, wantBlobs)
+	}
+	if _, err := os.Stat(wantBlobs); !os.IsNotExist(err) {
+		t.Fatalf("LoadWithOptions should not create blob dir on disk, stat err = %v", err)
+	}
+}
+
+func TestApplyConfigUpdateRollsBackOnWriteError(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yaml")
+	if err := WriteDefaultConfig(configPath); err != nil {
+		t.Fatalf("WriteDefaultConfig error: %v", err)
+	}
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load error: %v", err)
+	}
+	before := cfg.Logging.BodyPreviewBytes
+
+	// Point configPath to a non-existent directory so atomic save fails.
+	cfg.configPath = filepath.Join(dir, "missing-dir", "config.yaml")
+	err = cfg.ApplyConfigUpdate(func(c *PersistedConfig) error {
+		c.Logging.BodyPreviewBytes = 999999
+		return nil
+	})
+	if err == nil {
+		t.Fatal("ApplyConfigUpdate succeeded on missing directory, want error")
+	}
+	if cfg.Logging.BodyPreviewBytes != before {
+		t.Fatalf("in-memory state mutated after failed save: got %d, want %d", cfg.Logging.BodyPreviewBytes, before)
+	}
+}
+
+func TestExampleConfigLoadsStrictly(t *testing.T) {
+	examplePath := filepath.Join("..", "..", "config.example.yaml")
+	if _, err := Load(examplePath); err != nil {
+		t.Fatalf("config.example.yaml failed strict Load: %v", err)
+	}
+}

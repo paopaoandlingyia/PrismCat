@@ -253,3 +253,39 @@ func TestEnsureModelPathTemplatesInitializedRollsBackWhenSaveFails(t *testing.T)
 		t.Fatalf("failed initialization was not rolled back: %#v", cfg.LogRules)
 	}
 }
+
+func TestLoggingRulesSnapshotServesDefaultsWithoutWritingFile(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yaml")
+	original := "# user comment\nserver:\n  port: 8711\n"
+	if err := os.WriteFile(configPath, []byte(original), 0600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load error: %v", err)
+	}
+
+	snapshot := cfg.LoggingRulesSnapshot()
+	if len(snapshot.ModelPathTemplates) != 3 {
+		t.Fatalf("default templates count = %d, want 3", len(snapshot.ModelPathTemplates))
+	}
+
+	// File on disk must remain untouched (comment preserved).
+	afterRead, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	if string(afterRead) != original {
+		t.Fatalf("config.yaml was modified by reading defaults:\n%s", afterRead)
+	}
+
+	// Explicit empty save persists initialized=true and stays empty afterwards.
+	if err := cfg.ReplaceModelPathTemplates([]ModelPathTemplate{}); err != nil {
+		t.Fatalf("ReplaceModelPathTemplates([]) error: %v", err)
+	}
+	if got := cfg.LoggingRulesSnapshot().ModelPathTemplates; len(got) != 0 {
+		t.Fatalf("templates after explicit clear = %#v, want empty", got)
+	}
+}

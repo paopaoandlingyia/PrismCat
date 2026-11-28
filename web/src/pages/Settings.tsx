@@ -79,6 +79,7 @@ type FieldBlockProps = {
     hint?: string
     htmlFor?: string
     unit?: string
+    envVar?: string
     children: ReactNode
 }
 
@@ -87,6 +88,8 @@ type ToggleSettingProps = {
     description: string
     checked: boolean
     onCheckedChange: (checked: boolean) => void
+    disabled?: boolean
+    envVar?: string
 }
 
 const requestOverrideExample = JSON.stringify([
@@ -539,7 +542,26 @@ function InfoTooltip({ content }: { content: string }) {
     )
 }
 
-function FieldBlock({ label, hint, htmlFor, unit, children }: FieldBlockProps) {
+function EnvOverrideBadge({ name }: { name: string }) {
+    const { t } = useTranslation()
+    return (
+        <Tooltip>
+            <TooltipTrigger asChild>
+                <Badge
+                    variant="secondary"
+                    className="h-5 cursor-help rounded px-1.5 font-mono text-[11px] font-normal text-muted-foreground"
+                >
+                    {t('settings.env_controlled', { name })}
+                </Badge>
+            </TooltipTrigger>
+            <TooltipContent className="max-w-xs text-xs leading-relaxed">
+                {t('settings.env_controlled_hint', { name })}
+            </TooltipContent>
+        </Tooltip>
+    )
+}
+
+function FieldBlock({ label, hint, htmlFor, unit, envVar, children }: FieldBlockProps) {
     return (
         <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-2.5">
@@ -555,6 +577,7 @@ function FieldBlock({ label, hint, htmlFor, unit, children }: FieldBlockProps) {
                         {unit}
                     </span>
                 )}
+                {envVar && <EnvOverrideBadge name={envVar} />}
             </div>
             {children}
         </div>
@@ -679,6 +702,8 @@ function ToggleSetting({
     description,
     checked,
     onCheckedChange,
+    disabled = false,
+    envVar,
 }: ToggleSettingProps) {
     const id = useId()
     return (
@@ -687,16 +712,21 @@ function ToggleSetting({
                 id={id}
                 checked={checked}
                 onCheckedChange={onCheckedChange}
+                disabled={disabled}
                 className="shrink-0 data-[state=unchecked]:bg-border/60"
             />
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
                 <Label
                     htmlFor={id}
-                    className="cursor-pointer select-none text-sm font-medium text-foreground hover:text-foreground transition-colors"
+                    className={cn(
+                        "select-none text-sm font-medium text-foreground transition-colors",
+                        disabled ? "cursor-not-allowed opacity-70" : "cursor-pointer hover:text-foreground",
+                    )}
                 >
                     {label}
                 </Label>
                 <InfoTooltip content={description} />
+                {envVar && <EnvOverrideBadge name={envVar} />}
             </div>
         </div>
     )
@@ -877,6 +907,14 @@ export function Settings() {
     const [usageAdvancedRulesOpen, setUsageAdvancedRulesOpen] = useState(false)
     const [usageBindings, setUsageBindings] = useState<Record<string, OverrideBinding>>({})
     const [dirtyTargetBindingUpstreams, setDirtyTargetBindingUpstreams] = useState<Set<string>>(new Set())
+
+    const envOverrides = config?.env_overrides || {}
+    const envPathRouting = envOverrides['server.enable_path_routing']
+    const envPathRoutingPrefix = envOverrides['server.path_routing_prefix']
+    const envRetentionDays = envOverrides['storage.retention_days']
+    const envMaxStorage = envOverrides['storage.max_storage_bytes']
+    const envOverridesEnabled = envOverrides['request_overrides.enabled']
+    const envProxyDomains = envOverrides['server.proxy_domains']
 
     const domainSuffix = config?.server?.proxy_domains?.[0] || 'localhost'
     const previewUpstreamName = upstreams[0]?.name || 'openai'
@@ -1230,7 +1268,7 @@ export function Settings() {
     }
 
     const buildOverridesPayload = (bindings: Record<string, OverrideBinding>, rules: unknown[]) => ({
-        enabled: requestOverridesEnabled,
+        ...(envOverridesEnabled ? {} : { enabled: requestOverridesEnabled }),
         max_body_bytes: overrideMaxBodyKB * 1024,
         upstreams: bindings,
         rules,
@@ -1766,24 +1804,9 @@ export function Settings() {
         setSaving(true)
         try {
             const committed = commitSelectedTarget(editingUpstream)
-            const overrideRules = parseOverrideRules()
-            const usageRules = parseUsageRules()
-            const nextBindings = { ...overrideBindings }
-            const nextUsageBindings = { ...usageBindings }
             if (committed.usesTargetPresets) {
-                delete nextBindings[committed.name]
-                delete nextUsageBindings[committed.name]
                 if (Object.values(committed.targets).some(target => !target.url.trim())) {
                     throw new Error(t('upstream_manager.target_url_required'))
-                }
-            } else {
-                nextBindings[committed.name] = {
-                    enabled: committed.overrideEnabled,
-                    rule_names: committed.ruleNames,
-                }
-                nextUsageBindings[committed.name] = {
-                    enabled: committed.usageEnabled,
-                    rule_names: committed.usageRuleNames,
                 }
             }
             await addUpstream(
@@ -1803,11 +1826,19 @@ export function Settings() {
                     mode: committed.sseKeepaliveMode,
                     interval: committed.sseKeepaliveInterval,
                 },
+                committed.usesTargetPresets
+                    ? { clear_legacy_bindings: true }
+                    : {
+                        request_overrides_binding: {
+                            enabled: committed.overrideEnabled,
+                            rule_names: committed.ruleNames,
+                        },
+                        usage_extraction_binding: {
+                            enabled: committed.usageEnabled,
+                            rule_names: committed.usageRuleNames,
+                        },
+                    },
             )
-            await updateConfig({
-                request_overrides: buildOverridesPayload(nextBindings, overrideRules),
-                usage_extraction: buildUsageExtractionPayload(nextUsageBindings, usageRules),
-            })
             toast.success(t('settings.config_saved'))
             setEditingUpstream(null)
             loadData()
@@ -1843,11 +1874,16 @@ export function Settings() {
             const overrideRules = parseOverrideRules()
             const usageRules = parseUsageRules()
 
+            const serverPayload: { enable_path_routing?: boolean; path_routing_prefix?: string } = {}
+            if (!envPathRouting) serverPayload.enable_path_routing = enablePathRouting
+            if (!envPathRoutingPrefix) serverPayload.path_routing_prefix = pathRoutingPrefix
+
+            const storagePayload: { retention_days?: number; max_storage_bytes?: number } = {}
+            if (!envRetentionDays) storagePayload.retention_days = retentionDays
+            if (!envMaxStorage) storagePayload.max_storage_bytes = Math.round(maxStorageGB * 1024 * 1024 * 1024)
+
             await updateConfig({
-                server: {
-                    enable_path_routing: enablePathRouting,
-                    path_routing_prefix: pathRoutingPrefix,
-                },
+                ...(Object.keys(serverPayload).length > 0 ? { server: serverPayload } : {}),
                 logging: {
                     max_request_body: maxRequestBody * 1024,
                     max_response_body: maxResponseBody * 1024,
@@ -1857,10 +1893,7 @@ export function Settings() {
                     store_base64: storeBase64,
                     early_request_body_snapshot: earlyRequestBodySnapshot,
                 },
-                storage: {
-                    retention_days: retentionDays,
-                    max_storage_bytes: Math.round(maxStorageGB * 1024 * 1024 * 1024),
-                },
+                ...(Object.keys(storagePayload).length > 0 ? { storage: storagePayload } : {}),
                 request_overrides: buildOverridesPayload(overrideBindings, overrideRules),
                 usage_extraction: buildUsageExtractionPayload(usageBindings, usageRules),
             })
@@ -2342,6 +2375,7 @@ export function Settings() {
                                                     name: previewUpstreamName,
                                                     suffix: domainSuffix,
                                                 })}
+                                                envVar={envProxyDomains}
                                             >
                                                 {/* 容器放宽后给输入框封顶:装 ".localhost" 的框子没必要跟着拉到 500px */}
                                                 <Input
@@ -2354,11 +2388,13 @@ export function Settings() {
                                                 label={t('settings.path_routing_prefix')}
                                                 htmlFor="path-routing-prefix"
                                                 hint={t('settings.path_routing_prefix_hint')}
+                                                envVar={envPathRoutingPrefix}
                                             >
                                                 <Input
                                                     id="path-routing-prefix"
                                                     value={pathRoutingPrefix}
                                                     onChange={e => setPathRoutingPrefix(e.target.value)}
+                                                    disabled={Boolean(envPathRoutingPrefix)}
                                                     placeholder="/_proxy"
                                                     className="h-9 w-full max-w-md rounded-md border-input bg-background text-sm transition-colors focus-visible:bg-background"
                                                 />
@@ -2369,6 +2405,8 @@ export function Settings() {
                                                     description={t('settings.enable_path_routing_hint')}
                                                     checked={enablePathRouting}
                                                     onCheckedChange={setEnablePathRouting}
+                                                    disabled={Boolean(envPathRouting)}
+                                                    envVar={envPathRouting}
                                                 />
                                             </div>
                                         </div>
@@ -2883,6 +2921,7 @@ export function Settings() {
                                                 hint={t('settings.retention_days_hint')}
                                                 htmlFor="retention-days"
                                                 unit={t('settings.days')}
+                                                envVar={envRetentionDays}
                                             >
                                                 <Input
                                                     id="retention-days"
@@ -2890,6 +2929,7 @@ export function Settings() {
                                                     min="0"
                                                     value={retentionDays}
                                                     onChange={e => setRetentionDays(Number(e.target.value))}
+                                                    disabled={Boolean(envRetentionDays)}
                                                     className="h-9 w-full rounded-md border-input bg-background text-sm transition-colors focus-visible:bg-background"
                                                 />
                                             </FieldBlock>
@@ -2898,6 +2938,7 @@ export function Settings() {
                                                 hint={t('settings.max_storage_bytes_hint')}
                                                 htmlFor="max-storage"
                                                 unit="GB"
+                                                envVar={envMaxStorage}
                                             >
                                                 <Input
                                                     id="max-storage"
@@ -2906,6 +2947,7 @@ export function Settings() {
                                                     step="0.1"
                                                     value={maxStorageGB}
                                                     onChange={e => setMaxStorageGB(Number(e.target.value))}
+                                                    disabled={Boolean(envMaxStorage)}
                                                     className="h-9 w-full rounded-md border-input bg-background text-sm transition-colors focus-visible:bg-background"
                                                 />
                                             </FieldBlock>
@@ -3243,6 +3285,8 @@ export function Settings() {
                                                     description={t('settings.request_overrides_enable_hint')}
                                                     checked={requestOverridesEnabled}
                                                     onCheckedChange={setRequestOverridesEnabled}
+                                                    disabled={Boolean(envOverridesEnabled)}
+                                                    envVar={envOverridesEnabled}
                                                 />
                                             </div>
 

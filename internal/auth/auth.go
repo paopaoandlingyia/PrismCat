@@ -113,9 +113,12 @@ func (m *Manager) Setup(w http.ResponseWriter, r *http.Request, password string)
 	if err != nil {
 		return m.Status(r), err
 	}
-	m.cfg.SetUIPasswordHash(hashValue)
-	if err := m.cfg.Save(); err != nil {
+	applied, err := m.cfg.SetupUIPasswordHash(hashValue)
+	if err != nil {
 		return m.Status(r), err
+	}
+	if !applied {
+		return m.Status(r), ErrAlreadySetup
 	}
 
 	expiresAt, err := m.setSessionCookie(w, r)

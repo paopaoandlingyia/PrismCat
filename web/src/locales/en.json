@@ -364,6 +364,8 @@
         "upstream_added": "Upstream added",
         "upstream_removed": "Upstream removed",
         "config_saved": "Config saved",
+        "env_controlled": "Env: {{name}}",
+        "env_controlled_hint": "Currently controlled by environment variable {{name}} and not saved to config.yaml. Update the env var and restart to change it.",
         "copy_proxy_url": "Click to copy proxy endpoint URL",
         "copy_path_proxy_url": "Click to copy path routing endpoint URL",
         "proxy_domain_suffix": "Proxy Domain Suffix",

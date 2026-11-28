@@ -2,4 +2,6 @@
 
 package main
 
-func prepareWorkDir() error { return nil }
+func defaultBaseDir() (string, bool, error) { return "", false, nil }
+
+func prepareAppLogging(string, bool) error { return nil }

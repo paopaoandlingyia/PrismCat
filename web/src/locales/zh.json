@@ -364,6 +364,8 @@
         "upstream_added": "上游配置已添加",
         "upstream_removed": "上游配置已删除",
         "config_saved": "配置已保存",
+        "env_controlled": "环境变量: {{name}}",
+        "env_controlled_hint": "此项当前由环境变量 {{name}} 控制，不会写入 config.yaml。如需修改，请调整环境变量后重启服务。",
         "copy_proxy_url": "点击复制代理入口地址",
         "copy_path_proxy_url": "点击复制路径路由入口地址",
         "proxy_domain_suffix": "代理域名后缀",

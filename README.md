@@ -265,7 +265,27 @@ Then add `prismcat.example.com` to PrismCat's `proxy_domains`. The dashboard is 
 
 ## Configuration Reference
 
-The config file lives at `data/config.yaml` and is created on first launch. Most settings can also be changed from the Settings page in the UI.
+PrismCat stores all instance files inside a **single data directory** (defaults to `./data`, or `~/Library/Application Support/PrismCat/data` for macOS `.app`; override with `-data <dir>` or `PRISMCAT_DATA_DIR`):
+
+- `config.yaml`: Instance settings (created on first launch; normally edited in the Settings UI — stop the service before editing manually)
+- `prismcat.db`: SQLite request log database
+- `blobs/`: Detached storage for large request/response bodies
+
+### Environment Variables
+
+Deployment environment variables override matching fields in `config.yaml` at runtime and are **never written back to `config.yaml`**. Overridden fields are shown as locked in the Settings UI; removing the environment variable and restarting restores the value saved in `config.yaml`.
+
+| Variable | Purpose | Default |
+|---|---|---|
+| `PRISMCAT_DATA_DIR` | Instance data directory (`config.yaml`, `prismcat.db`, `blobs/`) | `./data` |
+| `PRISMCAT_ADDR` | Bind address (use `127.0.0.1` for local-only access) | empty (all interfaces) |
+| `PRISMCAT_PORT` | Listen port | `8711` |
+| `PRISMCAT_UI_HOSTS` | Dashboard hostnames (comma-separated) | `localhost,127.0.0.1` |
+| `PRISMCAT_PROXY_DOMAINS` | Base domains for subdomain routing (comma-separated) | `localhost` |
+| `PRISMCAT_UI_PASSWORD` | Dashboard password (takes precedence over config file) | empty (set on first UI visit) |
+| `PRISMCAT_ENABLE_PATH_ROUTING` | Enable path-based routing (`true` / `false`) | `false` |
+
+> Legacy deployment variables (`PRISMCAT_RETENTION_DAYS`, `PRISMCAT_MAX_STORAGE_BYTES`, `PRISMCAT_PATH_ROUTING_PREFIX`, `PRISMCAT_REQUEST_OVERRIDES_ENABLED`, etc.) remain supported with the same non-persisting override behavior.
 
 <details>
 <summary>Full config example</summary>

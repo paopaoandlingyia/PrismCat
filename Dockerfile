@@ -36,6 +36,6 @@ EXPOSE 8711
 # 每 30 秒检查一次，如果连续 3 次失败，容器会被标记为 unhealthy
 # 启动 5 秒后开始检查
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-  CMD wget --no-verbose --tries=1 --spider http://localhost:8711/healthz || exit 1
+  CMD sh -c 'wget --no-verbose --tries=1 --spider "http://localhost:${PRISMCAT_PORT:-8711}/healthz"' || exit 1
 
-CMD ["./prismcat", "-config", "data/config.yaml"]
+CMD ["./prismcat", "-data", "/app/data"]
